@@ -25,7 +25,7 @@ docker compose up --build -d --wait
 docker compose exec -T backend python -m scripts.seed_demo
 ```
 
-API 网关 `http://127.0.0.1:18475`。直接后端端口为 `19475`，数据库端口为 `17975`。
+API 网关 `http://127.0.0.1:18475`。直接后端端口为 `19475`，主库端口为 `17975`，只读副本端口为 `28475`。
 查看 `/health`、`/api/profile` 和 `/openapi.json`。各端口默认仅监听本地回环地址。
 
 | 服务 | 职责 |
@@ -33,7 +33,8 @@ API 网关 `http://127.0.0.1:18475`。直接后端端口为 `19475`，数据库�
 | gateway | NGINX API 反向代理 |
 | backend | Python 3.11、FastAPI、Pydantic、SQLAlchemy |
 | worker | SQL 持久队列、业务执行和运行证据 |
-| db | PostgreSQL 16 / 输入、任务、证据和审计 |
+| db | PostgreSQL 16 主库 / 输入、任务、证据和审计，WAL 供副本流式追平 |
+| replica | PostgreSQL 16 热备只读副本，承接查询接口的读取 |
 | redis | Worker 心跳与依赖健康 |
 
 ## 演示权限
@@ -53,9 +54,17 @@ API 网关 `http://127.0.0.1:18475`。直接后端端口为 `19475`，数据库�
 2. POST `/api/auth/login` 取得操作员 JWT。随后的鉴权请求使用 `Authorization: Bearer <access_token>`。
 3. GET `/api/batches` 获取交班样本 ID，再 GET `/api/batches/{id}` 读取输入和校验和。
 4. POST `/api/batches` 保存这次交班快照，请求示例如下。
-5. POST `/api/runs` 携带 `{"input_id":"<新批次 ID>"}` 创建后台执行。
-6. GET `/api/runs/{id}` 直到状态为 `succeeded`，检查证据。
-7. GET `/api/runs/{id}/export` 下载 JSON。管理员可以从 `/api/audit` 查到创建、排队和完成记录。
+5. POST `/api/runs` 携带 `{"input_id":"<新批次 ID>"}` 创建后台执行。响应里的 `receipt` 是带签名的受理回执，须一并留存。
+6. GET `/api/runs/{id}?receipt=<受理回执>` 直到状态为 `succeeded`，检查证据。响应里的 `receipt` 是本次查询的完结回执，可继续使用。
+7. GET `/api/runs/{id}/export?receipt=<完结回执>` 下载 JSON。管理员可以从 `/api/audit` 查到创建、排队和完成记录。
+
+### 回执查询语义
+
+- 入队即返回受理回执；查询接口先查只读副本，2 秒内副本未追平回执（含副本查不到该演练）就改查主库，主库也不可达则返回 `503`。
+- 拿到受理或完结回执后，换任何终端、用同一回执查询，返回的状态不得旧于回执；回执校验失败或指向别场演练返回 `400`，主库确认该演练已不满足回执承诺返回 `409`。
+- 查询失败后重试可继续用原回执；成功响应会带回该状态对应的新回执。
+- 演练成功时，状态与两档证据（`repeatable_read`、`serializable`）在同一次事务入库、同一次快照读出，不会出现只有状态没有证据的响应。
+- 不带 `receipt` 的查询只走只读副本；副本不可达时返回 `503`，副本查不到则 `404`。
 
 ```json
 {
@@ -93,7 +102,8 @@ API 网关 `http://127.0.0.1:18475`。直接后端端口为 `19475`，数据库�
 - `backend/src/models.py` 定义用户、批次、任务、运行证据与审计表。
 - `backend/src/constants.py` 和 OpenAPI 定义角色与运行状态。任务状态依次为 queued、running、succeeded 或 failed。
 - `.env.example` 包含回环端口、数据库驱动、Redis 地址、JWT 与 seed 配置。
-- 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务。BI 或其他下游可读取导出的 JSON。
+- `.env.example` 中 `DB_HOST`/`DB_REPLICA_HOST` 指向主库与副本，`DB_PORT`/`REPLICA_PORT` 仅映射宿主端口，`REPLICA_WAIT_MS` 控制副本追平回执的等待上限（默认 2000 毫秒）。
+- 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务；副本未就绪时查询自动回落主库，`/health` 只要求主库与 redis 就绪。BI 或其他下游可读取导出的 JSON。
 - 停止并清除本次演示数据使用 `docker compose down -v --remove-orphans`。
 
 ## 许可证

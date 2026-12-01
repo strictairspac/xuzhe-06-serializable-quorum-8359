@@ -32,6 +32,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      replica:
+        # The standby is optional at startup: without it the query path simply
+        # answers from the primary, and /health stays ready.
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
       interval: 3s
@@ -65,14 +69,58 @@ services:
       POSTGRES_DB: ${DB_NAME}
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
+      REPLICATION_USER: ${DB_USER}
+      # Streaming replication for the read-only replica below.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
     volumes:
       - db-data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 3s
       timeout: 3s
       retries: 25
       start_period: 6s
+
+  replica:
+    # A hot standby is bootstrapped from the db service once it is ready, then
+    # kept streaming through WAL and served to the query path read-only.
+    image: postgres:16-alpine
+    container_name: ${COMPOSE_PROJECT_NAME:-xuzhe-06-serializable-quorum}-replica
+    user: root
+    command: ["bash", "/opt/replica/start.sh"]
+    ports:
+      - "127.0.0.1:${REPLICA_PORT:-28475}:5432"
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+      PRIMARY_HOST: db
+      PRIMARY_PORT: 5432
+      REPLICA_NAME: ${DB_REPLICA_NAME}
+      REPLICA_USER: ${DB_USER}
+      REPLICA_PASSWORD: ${DB_PASSWORD}
+      REPLICA_PORT: 5432
+    volumes:
+      - replica-data:/var/lib/postgresql/data
+      - ./db/replica:/opt/replica:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -d \"$$REPLICA_NAME\""]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+      start_period: 10s
 
   redis:
     image: redis:7-alpine
@@ -87,4 +135,5 @@ services:
       retries: 10
 volumes:
   db-data:
+  replica-data:
   redis-data:

@@ -1,13 +1,18 @@
 from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
-from src.database import engine
+from src.database import engine, replica_engine
 from src.encoding import checksum, new_id, now_ms
 from src.models import inputs, results, runs
 from src.repositories.audit import record
 
 
+# ``claim`` and ``lease_at_ms`` are execution bookkeeping; neither belongs in
+# API payloads.
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
+# Successful evidence always carries both isolation tiers side by side.
+EVIDENCE_TIERS = ("repeatable_read", "serializable")
 
 
 def enqueue(batch_id: str, actor: str):
@@ -58,6 +63,9 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
         if connection.execute(statement).rowcount != 1:
             return False
         if error is None:
+            # The terminal status and both evidence tiers are written in this
+            # single transaction. Any reader that sees ``succeeded`` therefore
+            # also sees the evidence committed alongside that same status.
             connection.execute(results.insert().values(
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
@@ -65,16 +73,34 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
         return True
 
 
-def get_run(run_id: str):
-    query = select(*public, results.c.evidence, results.c.checksum).select_from(
+def _snapshot_query():
+    return select(*public, results.c.evidence, results.c.checksum).select_from(
         runs.outerjoin(results, runs.c.id == results.c.run_id)
-    ).where(runs.c.id == run_id)
-    with engine.connect() as connection:
-        row = connection.execute(query).mappings().first()
-        return dict(row) if row else None
+    )
+
+
+def read_snapshot(connection, run_id: str):
+    """The run row exactly as one MVCC snapshot shows it, or ``None``."""
+    row = connection.execute(_snapshot_query().where(runs.c.id == run_id)).mappings().first()
+    return dict(row) if row else None
+
+
+def consistent(row: dict) -> bool:
+    """A successful snapshot must carry both evidence tiers from one commit."""
+    if row["status"] != Status.SUCCEEDED:
+        return True
+    if row["evidence"] is None or row["checksum"] != checksum(row["evidence"]):
+        return False
+    return all(isinstance(row["evidence"].get(tier), dict) for tier in EVIDENCE_TIERS)
 
 
 def list_runs(limit: int, offset: int):
-    results_query = select(*public).order_by(runs.c.created_at_ms.desc(), runs.c.id.desc())
-    with engine.connect() as connection:
-        return [dict(row) for row in connection.execute(results_query.limit(limit).offset(offset)).mappings()]
+    query = select(*public).order_by(runs.c.created_at_ms.desc(), runs.c.id.desc())
+    try:
+        with replica_engine.connect() as connection:
+            return [dict(row) for row in connection.execute(query.limit(limit).offset(offset)).mappings()]
+    except SQLAlchemyError:
+        # Listing carries no receipt; a standby outage simply falls through to
+        # the primary, which raises if it is unreachable too.
+        with engine.connect() as connection:
+            return [dict(row) for row in connection.execute(query.limit(limit).offset(offset)).mappings()]
